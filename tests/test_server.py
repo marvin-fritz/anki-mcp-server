@@ -1,0 +1,327 @@
+import asyncio
+from pathlib import Path
+
+import pytest
+
+import server as server_module
+from anki_client import AnkiConnectError
+from server import (
+    add_cards_impl as add_cards,
+    check_anki_connection_impl as check_anki_connection,
+    create_deck_impl as create_deck,
+    list_decks_impl as list_decks,
+    mcp,
+    preview_cards_impl as preview_cards,
+)
+
+
+class FakeClient:
+    def __init__(self, decks=None, fail_indices=None, setup_error=None):
+        self.decks = list(decks or [])
+        self.fail_indices = set(fail_indices or [])
+        self.setup_error = setup_error
+        self.added = []
+        self.created_decks = []
+        self.calls = []
+
+    def check_connection(self):
+        return 6
+
+    def ensure_model(self, model):
+        self.calls.append(("ensure_model", model))
+        if self.setup_error:
+            raise AnkiConnectError(self.setup_error)
+
+    def list_decks(self):
+        self.calls.append(("list_decks",))
+        return self.decks
+
+    def create_deck(self, deck):
+        self.calls.append(("create_deck", deck))
+        self.created_decks.append(deck)
+        self.decks.append(deck)
+        return 42
+
+    def add_card(self, deck, model, card):
+        self.calls.append(("add_card", deck, model))
+        index = len(self.added)
+        self.added.append(card)
+        if index in self.fail_indices:
+            raise AnkiConnectError("duplicate")
+        return 100 + index
+
+
+def sample_cards():
+    return [
+        {"front": "Q1", "back": r"A1 \[x\]", "tags": ["math"]},
+        {"front": "Q2", "back": "A2"},
+    ]
+
+
+def test_connection_deck_tools_and_errors():
+    client = FakeClient(decks=["Z", "Default"])
+    assert check_anki_connection(client=client) == {"connected": True, "version": 6}
+    assert list_decks(client=client) == {"success": True, "decks": ["Default", "Z"]}
+    assert create_deck(" Study ", client=client)["deck"] == "Study"
+
+    failing = FakeClient()
+    failing.check_connection = lambda: (_ for _ in ()).throw(
+        AnkiConnectError("offline")
+    )
+    assert check_anki_connection(client=failing) == {
+        "connected": False,
+        "error": "offline",
+    }
+
+
+@pytest.mark.parametrize("version", [5, 7])
+def test_connection_passes_through_reported_anki_version(version):
+    client = FakeClient()
+    client.check_connection = lambda: version
+
+    assert check_anki_connection(client=client) == {
+        "connected": True,
+        "version": version,
+    }
+
+
+def test_list_decks_reports_setup_failure_without_raising():
+    client = FakeClient()
+    client.list_decks = lambda: (_ for _ in ()).throw(AnkiConnectError("offline"))
+
+    assert list_decks(client=client) == {
+        "success": False,
+        "decks": [],
+        "error": "offline",
+    }
+
+
+def test_preview_is_normalized_and_never_uses_client(monkeypatch):
+    class ExplodingClient:
+        def __init__(self):
+            raise AssertionError("preview instantiated Anki client")
+
+    monkeypatch.setattr(server_module, "AnkiClient", ExplodingClient)
+    result = preview_cards(" Study ", "Alpha Anki Basic", sample_cards())
+    assert result["saved"] is False
+    assert result["deck"] == "Study"
+    assert result["count"] == 2
+    assert result["cards"][0]["back"] == sample_cards()[0]["back"]
+
+
+def test_preview_reports_indexed_validation_errors_and_warnings():
+    invalid = preview_cards(
+        "Default", "Alpha Anki Basic", [{"front": "", "back": "A"}]
+    )
+    assert invalid["success"] is False
+    assert invalid["errors"][0]["field"] == "cards.0.front"
+
+    warning = preview_cards(
+        "Default", "Alpha Anki Basic", [{"front": "Q", "back": r"\(broken"}]
+    )
+    assert warning["warnings"][0]["card_index"] == 0
+
+
+def test_add_cards_validates_before_client_use(monkeypatch):
+    class ExplodingClient:
+        def __init__(self):
+            raise AssertionError("invalid input reached Anki client")
+
+    monkeypatch.setattr(server_module, "AnkiClient", ExplodingClient)
+    result = add_cards(
+        "Default", "Alpha Anki Basic", [{"front": "", "back": "A"}]
+    )
+    assert result["success"] is False
+    assert result["created"] == 0
+    assert result["errors"][0]["field"] == "cards.0.front"
+
+
+def test_add_cards_creates_deck_and_reports_partial_failure():
+    client = FakeClient(decks=["Default"], fail_indices={1})
+    result = add_cards("Study", "Alpha Anki Basic", sample_cards(), client=client)
+    assert client.created_decks == ["Study"]
+    assert len(client.added) == 2
+    assert result["success"] is False
+    assert result["created"] == 1
+    assert result["failed"] == 1
+    assert result["note_ids"] == [100]
+    assert result["errors"] == [{"card_index": 1, "error": "duplicate"}]
+
+
+def test_add_cards_ensures_model_before_deck_and_notes():
+    client = FakeClient(decks=[])
+    result = add_cards("Study", "Alpha Anki Basic", sample_cards(), client=client)
+    assert result["created"] == 2
+    assert client.calls == [
+        ("ensure_model", "Alpha Anki Basic"),
+        ("list_decks",),
+        ("create_deck", "Study"),
+        ("add_card", "Study", "Alpha Anki Basic"),
+        ("add_card", "Study", "Alpha Anki Basic"),
+    ]
+
+
+def test_model_setup_failure_prevents_deck_and_note_writes():
+    client = FakeClient(decks=[], setup_error="Modellfelder fehlen")
+    result = add_cards("Study", "Alpha Anki Basic", sample_cards(), client=client)
+    assert result["success"] is False
+    assert result["created"] == 0
+    assert result["failed"] == 2
+    assert result["errors"] == [{"error": "Modellfelder fehlen"}]
+    assert client.calls == [("ensure_model", "Alpha Anki Basic")]
+    assert client.created_decks == []
+    assert client.added == []
+
+
+def test_preview_uses_canonical_model_without_client_access():
+    class ExplodingClient:
+        def __getattribute__(self, name):
+            raise AssertionError("preview touched Anki client")
+
+    result = preview_cards(
+        "Default",
+        "Alpha Anki Basic",
+        sample_cards(),
+        client=ExplodingClient(),
+    )
+    assert result["success"] is True
+    assert result["model"] == "Alpha Anki Basic"
+
+
+def test_add_cards_reports_deck_setup_failure_without_adding_cards():
+    client = FakeClient(decks=[])
+    client.create_deck = lambda deck: (_ for _ in ()).throw(
+        AnkiConnectError("setup failed")
+    )
+
+    result = add_cards("Study", "Alpha Anki Basic", sample_cards(), client=client)
+
+    assert result["success"] is False
+    assert result["created"] == 0
+    assert result["failed"] == 2
+    assert result["note_ids"] == []
+    assert result["errors"] == [{"error": "setup failed"}]
+    assert client.added == []
+
+
+def test_add_cards_continues_after_a_middle_card_fails():
+    cards = [
+        {"front": "Q1", "back": "A1"},
+        {"front": "Q2", "back": "A2"},
+        {"front": "Q3", "back": "A3"},
+    ]
+    client = FakeClient(decks=["Default"], fail_indices={1})
+
+    result = add_cards("Default", "Alpha Anki Basic", cards, client=client)
+
+    assert len(client.added) == 3
+    assert result["created"] == 2
+    assert result["failed"] == 1
+    assert result["note_ids"] == [100, 102]
+    assert result["errors"] == [{"card_index": 1, "error": "duplicate"}]
+
+
+def test_more_than_one_hundred_cards_are_rejected_before_client_use():
+    client = FakeClient()
+    result = add_cards(
+        "Default",
+        "Alpha Anki Basic",
+        [{"front": "Q", "back": "A"}] * 101,
+        client=client,
+    )
+    assert result["success"] is False
+    assert result["created"] == 0
+    assert client.created_decks == []
+    assert client.added == []
+
+
+def test_preview_rejects_more_than_one_hundred_cards_without_network(monkeypatch):
+    class ExplodingClient:
+        def __init__(self):
+            raise AssertionError("oversized preview instantiated Anki client")
+
+    monkeypatch.setattr(server_module, "AnkiClient", ExplodingClient)
+    result = preview_cards(
+        "Default",
+        "Alpha Anki Basic",
+        [{"front": "Q", "back": "A"}] * 101,
+    )
+
+    assert result["success"] is False
+    assert result["saved"] is False
+    assert result["errors"][0]["field"] == "cards"
+
+
+def test_fastmcp_server_and_public_schemas_are_registered():
+    assert mcp.name == "Anki"
+    tools = asyncio.run(mcp.list_tools())
+    assert {tool.name for tool in tools} == {
+        "check_anki_connection",
+        "list_decks",
+        "create_deck",
+        "preview_cards",
+        "add_cards",
+    }
+    for tool in tools:
+        assert "client" not in tool.inputSchema.get("properties", {})
+
+
+@pytest.mark.parametrize("tool_name", ["preview_cards", "add_cards"])
+def test_card_tool_input_schema_is_self_describing(tool_name):
+    tools = {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
+    schema = tools[tool_name].inputSchema
+
+    assert schema["properties"]["model"]["default"] == "Alpha Anki Basic"
+    assert "cards" in schema["required"]
+    cards_schema = schema["properties"]["cards"]
+    assert cards_schema["type"] == "array"
+    assert cards_schema["minItems"] == 1
+    assert cards_schema["maxItems"] == 100
+
+    item_schema = cards_schema["items"]
+    if "$ref" in item_schema:
+        item_schema = schema["$defs"][item_schema["$ref"].rsplit("/", 1)[-1]]
+    assert item_schema["type"] == "object"
+    assert item_schema["additionalProperties"] is False
+    assert set(item_schema["required"]) == {"front", "back"}
+    properties = item_schema["properties"]
+    assert properties["front"]["type"] == "string"
+    assert properties["back"]["type"] == "string"
+    assert properties["tags"]["type"] == "array"
+    assert properties["tags"]["items"]["type"] == "string"
+    assert properties["contains_latex"]["type"] == "boolean"
+    for optional_text_field in ("source", "difficulty"):
+        assert optional_text_field not in item_schema["required"]
+        assert {choice["type"] for choice in properties[optional_text_field]["anyOf"]} == {
+            "string",
+            "null",
+        }
+
+
+def test_confirmation_policy_is_exposed_to_mcp_clients():
+    assert "Bestätigung" in mcp.instructions
+    tools = {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
+    assert "Bestätigung" in tools["add_cards"].description
+
+
+def test_readme_documents_setup_workflow_and_troubleshooting():
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    required_terms = [
+        "AnkiConnect",
+        "Claude Desktop",
+        "check_anki_connection",
+        "list_decks",
+        "create_deck",
+        "preview_cards",
+        "add_cards",
+        r"\( ... \)",
+        r"\[ ... \]",
+        "[$] ... [/$]",
+        "[$$] ... [/$$]",
+        "Repository",
+        "pytest",
+        "Troubleshooting",
+        "Alpha Anki Basic",
+        "automatisch",
+    ]
+    assert all(term in readme for term in required_terms)
