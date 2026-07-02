@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 from numbers import Real
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -31,6 +32,15 @@ MODEL_CSS = """.card {
 MODEL_TEMPLATE_NAME = "Card 1"
 MODEL_TEMPLATE_FRONT = "{{Front}}"
 MODEL_TEMPLATE_BACK = "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}"
+
+
+@dataclass(frozen=True)
+class NoteSnapshot:
+    note_id: int
+    model_name: str
+    front: str | None
+    back: str | None
+    tags: tuple[str, ...]
 
 
 class AnkiConnectError(RuntimeError):
@@ -207,14 +217,14 @@ class AnkiClient:
     def find_model_note_ids(self, deck: str | None = None) -> list[int]:
         return self.find_notes(self._build_search_query(deck=deck))
 
-    def get_notes_info(self, note_ids: list[int]) -> list[NoteInfo]:
+    def get_note_snapshots(self, note_ids: list[int]) -> list[NoteSnapshot]:
         if not note_ids:
             return []
         result = self.request("notesInfo", {"notes": note_ids})
         if not isinstance(result, list):
             raise AnkiConnectError("Die Notizinformationen von AnkiConnect sind ungültig.")
 
-        notes: list[NoteInfo] = []
+        snapshots: list[NoteSnapshot] = []
         for entry in result:
             if entry == {}:
                 continue
@@ -222,15 +232,15 @@ class AnkiClient:
                 raise AnkiConnectError(
                     "Die Notizinformationen von AnkiConnect sind ungültig."
                 )
-            if entry.get("modelName") != DEFAULT_MODEL:
-                continue
 
             note_id = entry.get("noteId")
+            model_name = entry.get("modelName")
             tags = entry.get("tags")
             fields = entry.get("fields")
             if (
                 isinstance(note_id, bool)
                 or not isinstance(note_id, int)
+                or not isinstance(model_name, str)
                 or not isinstance(tags, list)
                 or not all(isinstance(tag, str) for tag in tags)
                 or not isinstance(fields, dict)
@@ -239,26 +249,58 @@ class AnkiClient:
                     "Die Notizinformationen von AnkiConnect sind ungültig."
                 )
 
-            front_field = fields.get("Front")
-            back_field = fields.get("Back")
-            if (
-                not isinstance(front_field, dict)
-                or not isinstance(front_field.get("value"), str)
-                or not isinstance(back_field, dict)
-                or not isinstance(back_field.get("value"), str)
-            ):
-                raise AnkiConnectError(
-                    "Die Notizinformationen von AnkiConnect sind ungültig."
-                )
-            notes.append(
-                NoteInfo(
-                    note_id=note_id,
-                    front=front_field["value"],
-                    back=back_field["value"],
-                    tags=tuple(tags),
-                )
+            front: str | None = None
+            back: str | None = None
+            if model_name == DEFAULT_MODEL:
+                front_field = fields.get("Front")
+                back_field = fields.get("Back")
+                if (
+                    not isinstance(front_field, dict)
+                    or not isinstance(front_field.get("value"), str)
+                    or not isinstance(back_field, dict)
+                    or not isinstance(back_field.get("value"), str)
+                ):
+                    raise AnkiConnectError(
+                        "Die Notizinformationen von AnkiConnect sind ungültig."
+                    )
+                front = front_field["value"]
+                back = back_field["value"]
+            snapshots.append(
+                NoteSnapshot(note_id, model_name, front, back, tuple(tags))
             )
-        return notes
+        return snapshots
+
+    def get_notes_info(self, note_ids: list[int]) -> list[NoteInfo]:
+        return [
+            NoteInfo(
+                note_id=snapshot.note_id,
+                front=snapshot.front,
+                back=snapshot.back,
+                tags=snapshot.tags,
+            )
+            for snapshot in self.get_note_snapshots(note_ids)
+            if snapshot.model_name == DEFAULT_MODEL
+            and snapshot.front is not None
+            and snapshot.back is not None
+        ]
+
+    def update_note(
+        self, note_id: int, front: str, back: str, tags: list[str]
+    ) -> None:
+        result = self.request(
+            "updateNote",
+            {
+                "note": {
+                    "id": note_id,
+                    "fields": {"Front": front, "Back": back},
+                    "tags": tags,
+                }
+            },
+        )
+        if result is not None:
+            raise AnkiConnectError(
+                "AnkiConnect bestätigte die Aktualisierung nicht."
+            )
 
     def search_notes(
         self, text: str, deck: str | None = None, limit: int = 20

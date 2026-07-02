@@ -3,7 +3,7 @@ from urllib.error import URLError
 
 import pytest
 
-from anki_client import AnkiClient, AnkiConnectError
+from anki_client import AnkiClient, AnkiConnectError, NoteSnapshot
 from card_intelligence import NoteInfo
 from models import CardInput
 
@@ -603,3 +603,68 @@ def test_notes_info_rejects_malformed_canonical_entries(entry):
     )
     with pytest.raises(AnkiConnectError, match="Notizinformationen"):
         client.get_notes_info([1])
+
+
+def test_note_snapshots_preserve_foreign_model_identity():
+    client = AnkiClient(
+        transport=transport_with(
+            {
+                "result": [
+                    {},
+                    {
+                        "noteId": 2,
+                        "tags": ["legacy"],
+                        "modelName": "Einfach",
+                        "fields": {},
+                    },
+                    {
+                        "noteId": 3,
+                        "tags": ["math"],
+                        "modelName": "Alpha Anki Basic",
+                        "fields": {
+                            "Front": {"value": "Q"},
+                            "Back": {"value": "A"},
+                        },
+                    },
+                ],
+                "error": None,
+            },
+            {},
+        )
+    )
+
+    assert client.get_note_snapshots([1, 2, 3]) == [
+        NoteSnapshot(2, "Einfach", None, None, ("legacy",)),
+        NoteSnapshot(3, "Alpha Anki Basic", "Q", "A", ("math",)),
+    ]
+
+
+def test_update_note_uses_exact_update_note_payload():
+    captured = {}
+    client = AnkiClient(
+        transport=transport_with({"result": None, "error": None}, captured)
+    )
+
+    client.update_note(7, r"Frage \(x\)", "Antwort", ["math"])
+
+    assert captured["body"] == {
+        "action": "updateNote",
+        "version": 6,
+        "params": {
+            "note": {
+                "id": 7,
+                "fields": {"Front": r"Frage \(x\)", "Back": "Antwort"},
+                "tags": ["math"],
+            }
+        },
+    }
+
+
+@pytest.mark.parametrize("result", [False, 0, {}, []])
+def test_update_note_rejects_unexpected_results(result):
+    client = AnkiClient(
+        transport=transport_with({"result": result, "error": None}, {})
+    )
+
+    with pytest.raises(AnkiConnectError, match="Aktualisierung"):
+        client.update_note(7, "Q", "A", [])
