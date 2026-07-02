@@ -5,24 +5,39 @@ import pytest
 
 import server as server_module
 from anki_client import AnkiConnectError
+from card_intelligence import NoteInfo
 from server import (
     add_cards_impl as add_cards,
     check_anki_connection_impl as check_anki_connection,
+    check_duplicates_impl as check_duplicates,
     create_deck_impl as create_deck,
+    get_deck_context_impl as get_deck_context,
     list_decks_impl as list_decks,
     mcp,
     preview_cards_impl as preview_cards,
+    search_cards_impl as search_cards,
 )
 
 
 class FakeClient:
-    def __init__(self, decks=None, fail_indices=None, setup_error=None):
+    def __init__(
+        self,
+        decks=None,
+        fail_indices=None,
+        setup_error=None,
+        search_results=None,
+        note_ids=None,
+        note_infos=None,
+    ):
         self.decks = list(decks or [])
         self.fail_indices = set(fail_indices or [])
         self.setup_error = setup_error
         self.added = []
         self.created_decks = []
         self.calls = []
+        self.search_results = list(search_results or [])
+        self.note_ids = list(note_ids or [])
+        self.note_infos = list(note_infos or [])
 
     def check_connection(self):
         return 6
@@ -49,6 +64,19 @@ class FakeClient:
         if index in self.fail_indices:
             raise AnkiConnectError("duplicate")
         return 100 + index
+
+    def search_notes(self, text, deck=None, limit=20):
+        self.calls.append(("search_notes", text, deck, limit))
+        return self.search_results
+
+    def find_model_note_ids(self, deck=None):
+        self.calls.append(("find_model_note_ids", deck))
+        return self.note_ids
+
+    def get_notes_info(self, note_ids):
+        self.calls.append(("get_notes_info", list(note_ids)))
+        selected_ids = set(note_ids)
+        return [note for note in self.note_infos if note.note_id in selected_ids]
 
 
 def sample_cards():
@@ -235,6 +263,116 @@ def test_more_than_one_hundred_cards_are_rejected_before_client_use():
     assert client.added == []
 
 
+def test_search_cards_ranks_results_and_is_read_only():
+    client = FakeClient(
+        search_results=[
+            NoteInfo(2, "TCP-Verbindung", "Antwort 2", ("netz",)),
+            NoteInfo(1, "Was ist TCP?", "Antwort 1", ("tcp",)),
+        ]
+    )
+
+    result = search_cards("Was ist TCP?", deck="Netze", limit=10, client=client)
+
+    assert result["success"] is True
+    assert result["count"] == 2
+    assert [item["note_id"] for item in result["results"]] == [1, 2]
+    assert result["results"][0]["similarity"] == 1.0
+    assert client.calls == [("search_notes", "Was ist TCP?", "Netze", 10)]
+    assert client.added == []
+    assert client.created_decks == []
+
+
+@pytest.mark.parametrize(
+    ("function", "args"),
+    [
+        (search_cards, (" ",)),
+        (check_duplicates, (" ", sample_cards())),
+        (get_deck_context, (" ",)),
+    ],
+)
+def test_read_tools_validate_before_client_access(function, args):
+    class ExplodingClient:
+        def __getattribute__(self, name):
+            raise AssertionError("invalid input touched Anki client")
+
+    result = function(*args, client=ExplodingClient())
+
+    assert result["success"] is False
+    assert result["errors"]
+
+
+def test_search_cards_reports_anki_errors_without_raising():
+    client = FakeClient()
+    client.search_notes = lambda *args: (_ for _ in ()).throw(
+        AnkiConnectError("offline")
+    )
+
+    result = search_cards("TCP", client=client)
+
+    assert result == {
+        "success": False,
+        "count": 0,
+        "results": [],
+        "errors": [{"error": "offline"}],
+    }
+
+
+def test_duplicate_check_classifies_cards_and_caps_large_decks():
+    note_ids = list(range(1, 5002))
+    client = FakeClient(
+        note_ids=note_ids,
+        note_infos=[
+            NoteInfo(1, "Was ist TCP?", "A", ("netz",)),
+            NoteInfo(2, "Was ist das TCP-Protokoll?", "B", ("netz",)),
+        ],
+    )
+    cards = [
+        {"front": "Was ist TCP?", "back": "Neu"},
+        {"front": "Völlig anderes Thema", "back": "Neu"},
+    ]
+
+    result = check_duplicates("Netze", cards, client=client)
+
+    assert result["success"] is True
+    assert result["total_existing_notes"] == 5001
+    assert result["truncated"] is True
+    assert result["warnings"]
+    assert [item["classification"] for item in result["results"]] == [
+        "exact",
+        "unique",
+    ]
+    assert client.calls[0] == ("find_model_note_ids", "Netze")
+    assert client.calls[1][0] == "get_notes_info"
+    assert len(client.calls[1][1]) == 5000
+    assert client.added == []
+    assert client.created_decks == []
+
+
+def test_deck_context_returns_sample_and_tag_summary():
+    client = FakeClient(
+        note_ids=[3, 1, 2],
+        note_infos=[
+            NoteInfo(3, "C", "3", ("b",)),
+            NoteInfo(1, "A", "1", ("a", "b")),
+            NoteInfo(2, "B", "2", ("a",)),
+        ],
+    )
+
+    result = get_deck_context("Netze", limit=2, client=client)
+
+    assert result["success"] is True
+    assert result["total_notes"] == 3
+    assert result["truncated"] is False
+    assert [card["note_id"] for card in result["cards"]] == [1, 2]
+    assert result["top_tags"] == [
+        {"tag": "a", "count": 2},
+        {"tag": "b", "count": 2},
+    ]
+    assert result["warnings"] == []
+    assert client.added == []
+    assert client.created_decks == []
+
+
 def test_preview_rejects_more_than_one_hundred_cards_without_network(monkeypatch):
     class ExplodingClient:
         def __init__(self):
@@ -261,6 +399,9 @@ def test_fastmcp_server_and_public_schemas_are_registered():
         "create_deck",
         "preview_cards",
         "add_cards",
+        "search_cards",
+        "check_duplicates",
+        "get_deck_context",
     }
     for tool in tools:
         assert "client" not in tool.inputSchema.get("properties", {})
@@ -304,6 +445,23 @@ def test_confirmation_policy_is_exposed_to_mcp_clients():
     assert "Bestätigung" in tools["add_cards"].description
 
 
+def test_read_tool_schemas_expose_limits_and_required_fields():
+    tools = {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
+
+    search_schema = tools["search_cards"].inputSchema
+    assert set(search_schema["required"]) == {"text"}
+    assert search_schema["properties"]["limit"]["default"] == 20
+    assert search_schema["properties"]["limit"]["maximum"] == 100
+
+    duplicate_schema = tools["check_duplicates"].inputSchema
+    assert set(duplicate_schema["required"]) == {"cards", "deck"}
+    assert duplicate_schema["properties"]["cards"]["maxItems"] == 100
+
+    context_schema = tools["get_deck_context"].inputSchema
+    assert set(context_schema["required"]) == {"deck"}
+    assert context_schema["properties"]["limit"]["default"] == 30
+
+
 def test_readme_documents_setup_workflow_and_troubleshooting():
     readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
     required_terms = [
@@ -314,6 +472,12 @@ def test_readme_documents_setup_workflow_and_troubleshooting():
         "create_deck",
         "preview_cards",
         "add_cards",
+        "search_cards",
+        "check_duplicates",
+        "get_deck_context",
+        "0.78",
+        "lexikalisch",
+        "Embeddings",
         r"\( ... \)",
         r"\[ ... \]",
         "[$] ... [/$]",

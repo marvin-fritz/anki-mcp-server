@@ -150,6 +150,64 @@ class CardBatch(BaseModel):
         return normalized
 
 
+class SearchCardsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    deck: str | None = None
+    limit: int = Field(default=20, ge=1, le=100)
+
+    @field_validator("text")
+    @classmethod
+    def normalize_text(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Suchtext darf nicht leer sein")
+        return normalized
+
+    @field_validator("deck")
+    @classmethod
+    def normalize_optional_deck(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Deckname darf nicht leer sein")
+        return normalized
+
+
+class DuplicateCheckInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    deck: str
+    cards: list[CardInput] = Field(
+        min_length=1, max_length=MAX_CARDS_PER_REQUEST
+    )
+
+    @field_validator("deck")
+    @classmethod
+    def normalize_deck(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Deckname darf nicht leer sein")
+        return normalized
+
+
+class DeckContextInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    deck: str
+    limit: int = Field(default=30, ge=1, le=100)
+
+    @field_validator("deck")
+    @classmethod
+    def normalize_deck(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Deckname darf nicht leer sein")
+        return normalized
+
+
 def format_validation_error(error: ValidationError) -> list[dict[str, object]]:
     return [
         {

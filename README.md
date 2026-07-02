@@ -57,16 +57,39 @@ beenden und neu starten.
 - `check_anki_connection`
 - `list_decks`
 - `create_deck`
+- `search_cards`
+- `check_duplicates`
+- `get_deck_context`
 - `preview_cards`
 - `add_cards`
 
-## Sicherer Vorschau-Workflow
+Die drei Analyse-Tools lesen ausschließlich vorhandene Anki-Daten. Nur
+`create_deck` und ein bestätigter `add_cards`-Aufruf schreiben nach Anki.
 
-1. Karten erzeugen.
-2. Ausschließlich `preview_cards` aufrufen.
-3. Vorschau und Formelwarnungen prüfen.
-4. Ausdrückliche Nutzerbestätigung abwarten.
-5. Erst danach `add_cards` aufrufen.
+## Kontext-, Prüf- und Vorschau-Workflow
+
+1. Mit `get_deck_context` Stil, vorhandene Inhalte und häufige Tags lesen.
+2. Karten erzeugen und mit `check_duplicates` auf Überschneidungen prüfen.
+3. Auffällige Treffer bei Bedarf mit `search_cards` genauer untersuchen.
+4. Ausschließlich `preview_cards` aufrufen.
+5. Vorschau, Duplikathinweise und Formelwarnungen prüfen.
+6. Ausdrückliche Nutzerbestätigung abwarten.
+7. Erst danach `add_cards` aufrufen.
+
+## Suche und Duplikatprüfung
+
+`search_cards` durchsucht ausschließlich Notizen vom Typ `Alpha Anki Basic`
+und kann die Suche auf ein Deck begrenzen. `check_duplicates` vergleicht die
+normalisierte Vorderseite jeder neuen Karte lexikalisch mit vorhandenen
+Vorderseiten. Identischer normalisierter Text wird als `exact`, eine Ähnlichkeit
+ab `0.78` als `similar` und alles andere als `unique` klassifiziert. Pro Karte
+werden höchstens fünf Treffer zurückgegeben.
+
+Die Ähnlichkeitsprüfung ist eine schnelle, nachvollziehbare Entscheidungshilfe,
+keine semantische Garantie. Sie verwendet keine Embeddings, keine externe API
+und keine zusätzliche Datenbank. Bei mehr als 5000 passenden Notizen begrenzt
+der Server die Analyse und weist im Ergebnis mit `truncated` und einer Warnung
+darauf hin.
 
 ## Formeln und LaTeX
 
@@ -111,8 +134,9 @@ die Felder `Front`/`Back` und die MathJax-Darstellung in Anki kontrollieren.
 
 Der Server akzeptiert ausschließlich die lokale AnkiConnect-Adresse
 `http://localhost:8765`. `preview_cards` führt keine Netzwerk- oder
-Schreiboperation aus. Karten werden erst nach ausdrücklicher Bestätigung mit
-`add_cards` gespeichert.
+Schreiboperation aus. `search_cards`, `check_duplicates` und
+`get_deck_context` greifen nur lesend auf Anki zu. Karten werden erst nach
+ausdrücklicher Bestätigung mit `add_cards` gespeichert.
 
 ## Lizenz
 

@@ -6,19 +6,39 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import Field, ValidationError
 
 from anki_client import AnkiClient, AnkiConnectError
+from card_intelligence import (
+    NoteInfo,
+    classify_duplicates,
+    serialize_note,
+    similarity,
+    summarize_tags,
+)
 from config import DEFAULT_DECK, DEFAULT_MODEL, MAX_CARDS_PER_REQUEST
-from models import CardBatch, CardInput, format_validation_error
+from models import (
+    CardBatch,
+    CardInput,
+    DeckContextInput,
+    DuplicateCheckInput,
+    SearchCardsInput,
+    format_validation_error,
+)
 
 CardList = Annotated[
     list[CardInput],
     Field(min_length=1, max_length=MAX_CARDS_PER_REQUEST),
 ]
+MAX_ANALYSIS_NOTES = 5_000
+TRUNCATION_WARNING = (
+    "Das Deck enthält mehr als 5000 passende Notizen. "
+    "Die Analyse wurde auf die ersten 5000 begrenzt."
+)
 
 mcp = FastMCP(
     "Anki",
     instructions=(
-        "Zeige Karten zuerst mit preview_cards. Rufe add_cards erst nach "
-        "ausdrücklicher Bestätigung des Nutzers auf."
+        "Nutze get_deck_context vor der Kartenerstellung und prüfe neue Karten "
+        "mit check_duplicates. Zeige sie anschließend mit preview_cards. Rufe "
+        "add_cards erst nach ausdrücklicher Bestätigung des Nutzers auf."
     ),
 )
 
@@ -161,6 +181,132 @@ def add_cards_impl(
     }
 
 
+def search_cards_impl(
+    text: str,
+    deck: str | None = None,
+    limit: int = 20,
+    client: AnkiClient | None = None,
+) -> dict[str, Any]:
+    """Sucht lesend nach Karten und sortiert Treffer nach Frontähnlichkeit."""
+    try:
+        request = SearchCardsInput(text=text, deck=deck, limit=limit)
+    except ValidationError as error:
+        return {
+            "success": False,
+            "count": 0,
+            "results": [],
+            "errors": format_validation_error(error),
+        }
+
+    try:
+        notes = _client(client).search_notes(
+            request.text, request.deck, request.limit
+        )
+    except AnkiConnectError as error:
+        return {
+            "success": False,
+            "count": 0,
+            "results": [],
+            "errors": [{"error": str(error)}],
+        }
+
+    ranked = sorted(
+        ((similarity(request.text, note.front), note) for note in notes),
+        key=lambda item: (-item[0], item[1].note_id),
+    )
+    results = [serialize_note(note, score) for score, note in ranked]
+    return {"success": True, "count": len(results), "results": results}
+
+
+def _analysis_notes(
+    deck: str, client: AnkiClient | None
+) -> tuple[list[NoteInfo], int, bool]:
+    anki = _client(client)
+    note_ids = anki.find_model_note_ids(deck)
+    total = len(note_ids)
+    truncated = total > MAX_ANALYSIS_NOTES
+    notes = anki.get_notes_info(note_ids[:MAX_ANALYSIS_NOTES])
+    return notes, total, truncated
+
+
+def check_duplicates_impl(
+    deck: str,
+    cards: list[dict[str, Any]] | None,
+    client: AnkiClient | None = None,
+) -> dict[str, Any]:
+    """Prüft Karten lesend auf exakte oder lexikalisch ähnliche Frontseiten."""
+    try:
+        request = DuplicateCheckInput(deck=deck, cards=cards or [])
+    except ValidationError as error:
+        return {
+            "success": False,
+            "results": [],
+            "errors": format_validation_error(error),
+        }
+
+    try:
+        notes, total, truncated = _analysis_notes(request.deck, client)
+    except AnkiConnectError as error:
+        return {
+            "success": False,
+            "deck": request.deck,
+            "results": [],
+            "errors": [{"error": str(error)}],
+        }
+
+    results = classify_duplicates(request.cards, notes)
+    return {
+        "success": True,
+        "deck": request.deck,
+        "count": len(results),
+        "results": results,
+        "total_existing_notes": total,
+        "truncated": truncated,
+        "warnings": [TRUNCATION_WARNING] if truncated else [],
+    }
+
+
+def get_deck_context_impl(
+    deck: str,
+    limit: int = 30,
+    client: AnkiClient | None = None,
+) -> dict[str, Any]:
+    """Liefert lesend eine Kartenstichprobe und häufige Tags eines Decks."""
+    try:
+        request = DeckContextInput(deck=deck, limit=limit)
+    except ValidationError as error:
+        return {
+            "success": False,
+            "cards": [],
+            "top_tags": [],
+            "errors": format_validation_error(error),
+        }
+
+    try:
+        notes, total, truncated = _analysis_notes(request.deck, client)
+    except AnkiConnectError as error:
+        return {
+            "success": False,
+            "deck": request.deck,
+            "cards": [],
+            "top_tags": [],
+            "errors": [{"error": str(error)}],
+        }
+
+    ordered_notes = sorted(notes, key=lambda note: note.note_id)
+    return {
+        "success": True,
+        "deck": request.deck,
+        "total_notes": total,
+        "cards": [
+            serialize_note(note) for note in ordered_notes[: request.limit]
+        ],
+        "top_tags": summarize_tags(notes),
+        "truncated": truncated,
+        "warnings": [TRUNCATION_WARNING] if truncated else [],
+    }
+
+
 @mcp.tool()
 def check_anki_connection() -> dict[str, Any]:
     """Prüft, ob das lokale AnkiConnect erreichbar ist."""
@@ -205,6 +351,37 @@ def add_cards(
         model,
         [card.model_dump() for card in cards],
     )
+
+
+@mcp.tool()
+def search_cards(
+    text: Annotated[str, Field(min_length=1)],
+    deck: str | None = None,
+    limit: Annotated[int, Field(ge=1, le=100)] = 20,
+) -> dict[str, Any]:
+    """Sucht vorhandene Karten optional innerhalb eines Decks."""
+    return search_cards_impl(text, deck, limit)
+
+
+@mcp.tool()
+def check_duplicates(
+    cards: CardList,
+    deck: Annotated[str, Field(min_length=1)],
+) -> dict[str, Any]:
+    """Prüft neue Karten lesend auf exakte und ähnliche Frontseiten."""
+    return check_duplicates_impl(
+        deck,
+        [card.model_dump() for card in cards],
+    )
+
+
+@mcp.tool()
+def get_deck_context(
+    deck: Annotated[str, Field(min_length=1)],
+    limit: Annotated[int, Field(ge=1, le=100)] = 30,
+) -> dict[str, Any]:
+    """Liefert eine lesende Stichprobe und häufige Tags eines Decks."""
+    return get_deck_context_impl(deck, limit)
 
 
 if __name__ == "__main__":
