@@ -62,9 +62,11 @@ beenden und neu starten.
 - `get_deck_context`
 - `preview_cards`
 - `add_cards`
+- `update_cards`
 
 Die drei Analyse-Tools lesen ausschließlich vorhandene Anki-Daten. Nur
-`create_deck` und ein bestätigter `add_cards`-Aufruf schreiben nach Anki.
+`create_deck` sowie bestätigte `add_cards`- und `update_cards`-Aufrufe schreiben
+nach Anki.
 
 ## Kontext-, Prüf- und Vorschau-Workflow
 
@@ -75,6 +77,24 @@ Die drei Analyse-Tools lesen ausschließlich vorhandene Anki-Daten. Nur
 5. Vorschau, Duplikathinweise und Formelwarnungen prüfen.
 6. Ausdrückliche Nutzerbestätigung abwarten.
 7. Erst danach `add_cards` aufrufen.
+
+## Bestehende Karten bearbeiten
+
+Mit `search_cards` oder `get_deck_context` ermittelt Claude zuerst die
+`note_id` der gewünschten Karte. `update_cards` kann anschließend Front, Back
+und Tags von bis zu 100 Notizen ändern. Nicht angegebene Eigenschaften bleiben
+erhalten; `tags: []` entfernt ausdrücklich alle Tags.
+
+Claude darf `update_cards` erst nach ausdrücklicher Bestätigung aufrufen.
+Fehlerhafte Formelbegrenzungen werden vor dem Schreiben der betroffenen Notiz
+abgelehnt. Halte die Zielnotiz während der Änderung nicht im Anki-Browser zur
+Bearbeitung geöffnet, da AnkiConnect sie sonst möglicherweise nicht sichtbar
+aktualisiert.
+
+Ein Stapel ist nicht transaktional: Erfolgreiche Änderungen werden bei einem
+späteren Fehler nicht zurückgerollt. AnkiConnect kann außerdem Felder ändern,
+bevor das Aktualisieren der Tags fehlschlägt, und rollt diese Felder dann nicht
+zurück. Das Ergebnis meldet erfolgreiche und fehlgeschlagene Notizen getrennt.
 
 ## Suche und Duplikatprüfung
 
@@ -136,7 +156,8 @@ Der Server akzeptiert ausschließlich die lokale AnkiConnect-Adresse
 `http://localhost:8765`. `preview_cards` führt keine Netzwerk- oder
 Schreiboperation aus. `search_cards`, `check_duplicates` und
 `get_deck_context` greifen nur lesend auf Anki zu. Karten werden erst nach
-ausdrücklicher Bestätigung mit `add_cards` gespeichert.
+ausdrücklicher Bestätigung mit `add_cards` gespeichert oder mit `update_cards`
+bearbeitet.
 
 ## Lizenz
 

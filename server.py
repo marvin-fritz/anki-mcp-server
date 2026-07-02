@@ -17,6 +17,8 @@ from config import DEFAULT_DECK, DEFAULT_MODEL, MAX_CARDS_PER_REQUEST
 from models import (
     CardBatch,
     CardInput,
+    CardUpdateBatch,
+    CardUpdateInput,
     DeckContextInput,
     DuplicateCheckInput,
     SearchCardsInput,
@@ -25,6 +27,10 @@ from models import (
 
 CardList = Annotated[
     list[CardInput],
+    Field(min_length=1, max_length=MAX_CARDS_PER_REQUEST),
+]
+UpdateList = Annotated[
+    list[CardUpdateInput],
     Field(min_length=1, max_length=MAX_CARDS_PER_REQUEST),
 ]
 MAX_ANALYSIS_NOTES = 5_000
@@ -37,8 +43,9 @@ mcp = FastMCP(
     "Anki",
     instructions=(
         "Nutze get_deck_context vor der Kartenerstellung und prüfe neue Karten "
-        "mit check_duplicates. Zeige sie anschließend mit preview_cards. Rufe "
-        "add_cards erst nach ausdrücklicher Bestätigung des Nutzers auf."
+        "mit check_duplicates. Zeige neue Karten anschließend mit preview_cards. "
+        "Rufe add_cards oder update_cards erst nach ausdrücklicher Bestätigung "
+        "des Nutzers auf."
     ),
 )
 
@@ -177,6 +184,131 @@ def add_cards_impl(
         "failed": len(card_errors),
         "note_ids": note_ids,
         "errors": card_errors,
+        "warnings": warnings,
+    }
+
+
+def update_cards_impl(
+    updates: list[dict[str, Any]] | None,
+    client: AnkiClient | None = None,
+) -> dict[str, Any]:
+    """Aktualisiert bestätigte bestehende Karten direkt in Anki."""
+    try:
+        batch = CardUpdateBatch(updates=updates or [])
+    except ValidationError as error:
+        return {
+            "success": False,
+            "updated": 0,
+            "failed": 0,
+            "note_ids": [],
+            "errors": format_validation_error(error),
+            "warnings": [],
+        }
+
+    anki = _client(client)
+    try:
+        snapshots = anki.get_note_snapshots(
+            [update.note_id for update in batch.updates]
+        )
+    except AnkiConnectError as error:
+        return {
+            "success": False,
+            "updated": 0,
+            "failed": len(batch.updates),
+            "note_ids": [],
+            "errors": [{"error": str(error)}],
+            "warnings": [],
+        }
+
+    by_id = {snapshot.note_id: snapshot for snapshot in snapshots}
+    valid: list[tuple[int, int, CardInput]] = []
+    errors: list[dict[str, object]] = []
+    warnings: list[dict[str, object]] = []
+    for index, update in enumerate(batch.updates):
+        snapshot = by_id.get(update.note_id)
+        if snapshot is None:
+            errors.append(
+                {
+                    "update_index": index,
+                    "note_id": update.note_id,
+                    "error": "Notiz nicht gefunden",
+                }
+            )
+            continue
+        if snapshot.model_name != DEFAULT_MODEL:
+            errors.append(
+                {
+                    "update_index": index,
+                    "note_id": update.note_id,
+                    "error": f"Nur {DEFAULT_MODEL} darf bearbeitet werden",
+                }
+            )
+            continue
+
+        patch = update.to_patch()
+        if snapshot.front is None or snapshot.back is None:
+            errors.append(
+                {
+                    "update_index": index,
+                    "note_id": update.note_id,
+                    "error": "Notiz besitzt keine gültigen Front-/Back-Felder",
+                }
+            )
+            continue
+        front = patch["front"] if "front" in patch else snapshot.front
+        back = patch["back"] if "back" in patch else snapshot.back
+        tags = patch["tags"] if "tags" in patch else list(snapshot.tags)
+        assert isinstance(front, str)
+        assert isinstance(back, str)
+        assert isinstance(tags, list)
+        try:
+            after = CardInput(front=front, back=back, tags=tags)
+        except ValidationError as error:
+            errors.append(
+                {
+                    "update_index": index,
+                    "note_id": update.note_id,
+                    "error": "Ungültiger Karteninhalt",
+                    "details": format_validation_error(error),
+                }
+            )
+            continue
+        formula_warnings = after.latex_warnings(index)
+        if formula_warnings:
+            for warning in formula_warnings:
+                warning["update_index"] = warning.pop("card_index")
+            warnings.extend(formula_warnings)
+            errors.append(
+                {
+                    "update_index": index,
+                    "note_id": update.note_id,
+                    "error": "Ungültige Formelbegrenzung",
+                }
+            )
+            continue
+        valid.append((index, update.note_id, after))
+
+    note_ids: list[int] = []
+    for index, note_id, after in valid:
+        try:
+            anki.update_note(note_id, after.front, after.back, after.tags)
+            note_ids.append(note_id)
+        except AnkiConnectError as error:
+            errors.append(
+                {
+                    "update_index": index,
+                    "note_id": note_id,
+                    "error": str(error),
+                }
+            )
+
+    errors.sort(key=lambda item: int(item.get("update_index", -1)))
+    return {
+        "success": not errors,
+        "updated": len(note_ids),
+        "failed": len(batch.updates) - len(note_ids),
+        "note_ids": note_ids,
+        "errors": errors,
         "warnings": warnings,
     }
 
@@ -350,6 +482,14 @@ def add_cards(
         deck,
         model,
         [card.model_dump() for card in cards],
+    )
+
+
+@mcp.tool()
+def update_cards(updates: UpdateList) -> dict[str, Any]:
+    """Aktualisiert Karten erst nach ausdrücklicher Bestätigung des Nutzers."""
+    return update_cards_impl(
+        [update.model_dump(exclude_unset=True) for update in updates]
     )
 
 

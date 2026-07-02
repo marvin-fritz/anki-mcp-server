@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 import server as server_module
-from anki_client import AnkiConnectError
+from anki_client import AnkiConnectError, NoteSnapshot
 from card_intelligence import NoteInfo
 from server import (
     add_cards_impl as add_cards,
@@ -16,6 +16,7 @@ from server import (
     mcp,
     preview_cards_impl as preview_cards,
     search_cards_impl as search_cards,
+    update_cards_impl as update_cards,
 )
 
 
@@ -28,6 +29,8 @@ class FakeClient:
         search_results=None,
         note_ids=None,
         note_infos=None,
+        snapshots=None,
+        update_fail_ids=None,
     ):
         self.decks = list(decks or [])
         self.fail_indices = set(fail_indices or [])
@@ -38,6 +41,8 @@ class FakeClient:
         self.search_results = list(search_results or [])
         self.note_ids = list(note_ids or [])
         self.note_infos = list(note_infos or [])
+        self.snapshots = list(snapshots or [])
+        self.update_fail_ids = set(update_fail_ids or [])
 
     def check_connection(self):
         return 6
@@ -77,6 +82,16 @@ class FakeClient:
         self.calls.append(("get_notes_info", list(note_ids)))
         selected_ids = set(note_ids)
         return [note for note in self.note_infos if note.note_id in selected_ids]
+
+    def get_note_snapshots(self, note_ids):
+        self.calls.append(("get_note_snapshots", list(note_ids)))
+        selected = set(note_ids)
+        return [item for item in self.snapshots if item.note_id in selected]
+
+    def update_note(self, note_id, front, back, tags):
+        self.calls.append(("update_note", note_id, front, back, list(tags)))
+        if note_id in self.update_fail_ids:
+            raise AnkiConnectError("update failed")
 
 
 def sample_cards():
@@ -249,6 +264,104 @@ def test_add_cards_continues_after_a_middle_card_fails():
     assert result["errors"] == [{"card_index": 1, "error": "duplicate"}]
 
 
+def test_update_cards_preserves_omitted_fields_and_can_clear_tags():
+    client = FakeClient(
+        snapshots=[
+            NoteSnapshot(
+                7,
+                "Alpha Anki Basic",
+                "Alte Frage",
+                "Alte Antwort",
+                ("alt",),
+            ),
+        ]
+    )
+
+    result = update_cards(
+        [{"note_id": 7, "back": r"Neu \[x^2\]", "tags": []}],
+        client=client,
+    )
+
+    assert result == {
+        "success": True,
+        "updated": 1,
+        "failed": 0,
+        "note_ids": [7],
+        "errors": [],
+        "warnings": [],
+    }
+    assert client.calls == [
+        ("get_note_snapshots", [7]),
+        ("update_note", 7, "Alte Frage", r"Neu \[x^2\]", []),
+    ]
+
+
+def test_update_cards_preflights_missing_foreign_and_invalid_formula_notes():
+    client = FakeClient(
+        snapshots=[
+            NoteSnapshot(2, "Einfach", None, None, ()),
+            NoteSnapshot(3, "Alpha Anki Basic", "Q", "A", ()),
+            NoteSnapshot(4, "Alpha Anki Basic", "Q4", "A4", ()),
+        ]
+    )
+
+    result = update_cards(
+        [
+            {"note_id": 1, "front": "missing"},
+            {"note_id": 2, "front": "foreign"},
+            {"note_id": 3, "back": r"broken \[x"},
+            {"note_id": 4, "front": "Valid"},
+        ],
+        client=client,
+    )
+
+    assert result["updated"] == 1
+    assert result["failed"] == 3
+    assert result["note_ids"] == [4]
+    assert [error["update_index"] for error in result["errors"]] == [0, 1, 2]
+    assert [call[0] for call in client.calls] == [
+        "get_note_snapshots",
+        "update_note",
+    ]
+
+
+def test_update_cards_continues_after_middle_transport_failure():
+    client = FakeClient(
+        snapshots=[
+            NoteSnapshot(note_id, "Alpha Anki Basic", f"Q{note_id}", "A", ())
+            for note_id in (1, 2, 3)
+        ],
+        update_fail_ids={2},
+    )
+
+    result = update_cards(
+        [{"note_id": note_id, "back": "Neu"} for note_id in (1, 2, 3)],
+        client=client,
+    )
+
+    assert result["success"] is False
+    assert result["updated"] == 2
+    assert result["failed"] == 1
+    assert result["note_ids"] == [1, 3]
+    assert result["errors"] == [
+        {"update_index": 1, "note_id": 2, "error": "update failed"}
+    ]
+
+
+def test_invalid_update_batch_never_touches_client():
+    class ExplodingClient:
+        def __getattribute__(self, name):
+            raise AssertionError("invalid input touched Anki")
+
+    result = update_cards(
+        [{"note_id": 1}, {"note_id": 1, "front": "Q"}],
+        client=ExplodingClient(),
+    )
+
+    assert result["success"] is False
+    assert result["updated"] == 0
+
+
 def test_more_than_one_hundred_cards_are_rejected_before_client_use():
     client = FakeClient()
     result = add_cards(
@@ -402,6 +515,7 @@ def test_fastmcp_server_and_public_schemas_are_registered():
         "search_cards",
         "check_duplicates",
         "get_deck_context",
+        "update_cards",
     }
     for tool in tools:
         assert "client" not in tool.inputSchema.get("properties", {})
@@ -443,6 +557,17 @@ def test_confirmation_policy_is_exposed_to_mcp_clients():
     assert "Bestätigung" in mcp.instructions
     tools = {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
     assert "Bestätigung" in tools["add_cards"].description
+
+
+def test_update_cards_schema_and_confirmation_policy_are_public():
+    tools = {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
+    schema = tools["update_cards"].inputSchema
+
+    assert set(schema["required"]) == {"updates"}
+    assert schema["properties"]["updates"]["minItems"] == 1
+    assert schema["properties"]["updates"]["maxItems"] == 100
+    assert "Bestätigung" in tools["update_cards"].description
+    assert "update_cards" in mcp.instructions
 
 
 def test_read_tool_schemas_expose_limits_and_required_fields():
@@ -489,3 +614,17 @@ def test_readme_documents_setup_workflow_and_troubleshooting():
         "automatisch",
     ]
     assert all(term in readme for term in required_terms)
+
+
+def test_readme_documents_direct_card_editing():
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+
+    for term in (
+        "update_cards",
+        "note_id",
+        "100",
+        "Bestätigung",
+        "Anki-Browser",
+        "nicht transaktional",
+    ):
+        assert term in readme
