@@ -9,7 +9,13 @@ from config import (
     DEFAULT_MODEL,
     MAX_CARDS_PER_REQUEST,
 )
-from models import CardBatch, CardInput, format_validation_error
+from models import (
+    CardBatch,
+    CardInput,
+    CardUpdateBatch,
+    CardUpdateInput,
+    format_validation_error,
+)
 
 
 def test_safe_configuration_defaults():
@@ -70,3 +76,55 @@ def test_validation_errors_are_json_compatible_and_indexed():
         formatted = format_validation_error(error)
     assert formatted[0]["field"] == "cards.0.front"
     assert isinstance(formatted[0]["message"], str)
+
+
+def test_card_update_distinguishes_omitted_values_from_empty_tags():
+    update = CardUpdateInput(note_id=7, tags=[])
+
+    assert update.to_patch() == {"tags": []}
+    assert "front" not in update.to_patch()
+    assert "back" not in update.to_patch()
+
+
+def test_card_update_preserves_text_and_normalizes_tags():
+    update = CardUpdateInput(
+        note_id=7,
+        front=r"Neue Frage \(x\)",
+        back="Neue Antwort",
+        tags=[" mathe ", "", "mathe", "prüfung"],
+    )
+
+    assert update.to_patch() == {
+        "front": r"Neue Frage \(x\)",
+        "back": "Neue Antwort",
+        "tags": ["mathe", "prüfung"],
+    }
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"note_id": 0, "front": "Q"},
+        {"note_id": True, "front": "Q"},
+        {"note_id": 1},
+        {"note_id": 1, "front": None},
+        {"note_id": 1, "back": "  "},
+        {"note_id": 1, "tags": None},
+    ],
+)
+def test_card_update_rejects_invalid_or_empty_patches(payload):
+    with pytest.raises(ValidationError):
+        CardUpdateInput(**payload)
+
+
+def test_card_update_batch_requires_one_to_one_hundred_unique_notes():
+    update = CardUpdateInput(note_id=1, front="Q")
+
+    with pytest.raises(ValidationError):
+        CardUpdateBatch(updates=[])
+    with pytest.raises(ValidationError):
+        CardUpdateBatch(updates=[update] * 101)
+    with pytest.raises(ValidationError, match="mehrfach"):
+        CardUpdateBatch(
+            updates=[update, CardUpdateInput(note_id=1, back="A")]
+        )

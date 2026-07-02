@@ -67,6 +67,17 @@ def find_latex_warnings(text: str, field: str) -> list[LatexWarning]:
     return warnings
 
 
+def normalize_tags(values: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw_value in values:
+        value = raw_value.strip()
+        if value and value not in seen:
+            seen.add(value)
+            result.append(value)
+    return result
+
+
 class CardInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -87,14 +98,7 @@ class CardInput(BaseModel):
     @field_validator("tags")
     @classmethod
     def normalize_tags(cls, values: list[str]) -> list[str]:
-        result: list[str] = []
-        seen: set[str] = set()
-        for raw_value in values:
-            value = raw_value.strip()
-            if value and value not in seen:
-                seen.add(value)
-                result.append(value)
-        return result
+        return normalize_tags(values)
 
     @field_validator("source", "difficulty")
     @classmethod
@@ -122,6 +126,57 @@ class CardInput(BaseModel):
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump(exclude_none=True)
+
+
+class CardUpdateInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    note_id: int = Field(gt=0, strict=True)
+    front: str | None = None
+    back: str | None = None
+    tags: list[str] | None = None
+
+    @field_validator("front", "back")
+    @classmethod
+    def reject_blank_or_null_text(cls, value: str | None) -> str:
+        if value is None or not value.strip():
+            raise ValueError("darf nicht leer oder null sein")
+        return value
+
+    @field_validator("tags")
+    @classmethod
+    def normalize_update_tags(cls, values: list[str] | None) -> list[str]:
+        if values is None:
+            raise ValueError("Tags dürfen nicht null sein")
+        return normalize_tags(values)
+
+    @model_validator(mode="after")
+    def require_change(self) -> CardUpdateInput:
+        if not ({"front", "back", "tags"} & self.model_fields_set):
+            raise ValueError("Mindestens ein Feld muss geändert werden")
+        return self
+
+    def to_patch(self) -> dict[str, object]:
+        return {
+            name: getattr(self, name)
+            for name in ("front", "back", "tags")
+            if name in self.model_fields_set
+        }
+
+
+class CardUpdateBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    updates: list[CardUpdateInput] = Field(
+        min_length=1, max_length=MAX_CARDS_PER_REQUEST
+    )
+
+    @model_validator(mode="after")
+    def reject_duplicate_note_ids(self) -> CardUpdateBatch:
+        note_ids = [update.note_id for update in self.updates]
+        if len(note_ids) != len(set(note_ids)):
+            raise ValueError("Eine Notiz-ID darf nicht mehrfach vorkommen")
+        return self
 
 
 class CardBatch(BaseModel):
