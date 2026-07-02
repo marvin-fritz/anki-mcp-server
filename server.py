@@ -216,7 +216,14 @@ def update_cards_impl(
             "updated": 0,
             "failed": len(batch.updates),
             "note_ids": [],
-            "errors": [{"error": str(error)}],
+            "errors": [
+                {
+                    "update_index": index,
+                    "note_id": update.note_id,
+                    "error": str(error),
+                }
+                for index, update in enumerate(batch.updates)
+            ],
             "warnings": [],
         }
 

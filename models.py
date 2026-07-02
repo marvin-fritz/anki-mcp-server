@@ -11,6 +11,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 
 from config import DEFAULT_DECK, DEFAULT_MODEL, MAX_CARDS_PER_REQUEST
 
@@ -78,6 +79,10 @@ def normalize_tags(values: list[str]) -> list[str]:
     return result
 
 
+def _remove_schema_default(schema: dict[str, Any]) -> None:
+    schema.pop("default", None)
+
+
 class CardInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -132,9 +137,15 @@ class CardUpdateInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     note_id: int = Field(gt=0, strict=True)
-    front: str | None = None
-    back: str | None = None
-    tags: list[str] | None = None
+    front: str | SkipJsonSchema[None] = Field(
+        default=None, json_schema_extra=_remove_schema_default
+    )
+    back: str | SkipJsonSchema[None] = Field(
+        default=None, json_schema_extra=_remove_schema_default
+    )
+    tags: list[str] | SkipJsonSchema[None] = Field(
+        default=None, json_schema_extra=_remove_schema_default
+    )
 
     @field_validator("front", "back")
     @classmethod

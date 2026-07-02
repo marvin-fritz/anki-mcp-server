@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -325,6 +326,71 @@ def test_update_cards_preflights_missing_foreign_and_invalid_formula_notes():
     ]
 
 
+def test_update_cards_reports_each_note_when_snapshot_preflight_fails():
+    client = FakeClient()
+
+    def fail_snapshot_lookup(note_ids):
+        client.calls.append(("get_note_snapshots", list(note_ids)))
+        raise AnkiConnectError("offline")
+
+    client.get_note_snapshots = fail_snapshot_lookup
+
+    result = update_cards(
+        [
+            {"note_id": 7, "front": "Neu"},
+            {"note_id": 9, "tags": []},
+        ],
+        client=client,
+    )
+
+    assert result == {
+        "success": False,
+        "updated": 0,
+        "failed": 2,
+        "note_ids": [],
+        "errors": [
+            {"update_index": 0, "note_id": 7, "error": "offline"},
+            {"update_index": 1, "note_id": 9, "error": "offline"},
+        ],
+        "warnings": [],
+    }
+    assert client.calls == [("get_note_snapshots", [7, 9])]
+
+
+def test_update_cards_blocks_all_malformed_delimiters_including_preserved_fields():
+    client = FakeClient(
+        snapshots=[
+            NoteSnapshot(1, "Alpha Anki Basic", "bad [$$]x", "A", ()),
+            NoteSnapshot(2, "Alpha Anki Basic", "Q", "bad [$]x", ()),
+            NoteSnapshot(3, "Alpha Anki Basic", r"bad \[x", "A", ()),
+            NoteSnapshot(4, "Alpha Anki Basic", "Q", r"bad \(x", ()),
+        ]
+    )
+
+    result = update_cards(
+        [
+            {"note_id": 1, "back": "Neu"},
+            {"note_id": 2, "front": "Neu"},
+            {"note_id": 3, "tags": ["neu"]},
+            {"note_id": 4, "tags": []},
+        ],
+        client=client,
+    )
+
+    assert result["success"] is False
+    assert result["updated"] == 0
+    assert result["failed"] == 4
+    assert result["note_ids"] == []
+    assert [error["update_index"] for error in result["errors"]] == [0, 1, 2, 3]
+    assert {warning["delimiter"] for warning in result["warnings"]} == {
+        "[$$] ... [/$$]",
+        "[$] ... [/$]",
+        r"\[ ... \]",
+        r"\( ... \)",
+    }
+    assert client.calls == [("get_note_snapshots", [1, 2, 3, 4])]
+
+
 def test_update_cards_continues_after_middle_transport_failure():
     client = FakeClient(
         snapshots=[
@@ -568,6 +634,15 @@ def test_update_cards_schema_and_confirmation_policy_are_public():
     assert schema["properties"]["updates"]["maxItems"] == 100
     assert "Bestätigung" in tools["update_cards"].description
     assert "update_cards" in mcp.instructions
+
+    item_schema = schema["properties"]["updates"]["items"]
+    if "$ref" in item_schema:
+        item_schema = schema["$defs"][item_schema["$ref"].rsplit("/", 1)[-1]]
+    for field_name in ("front", "back", "tags"):
+        property_schema = item_schema["properties"][field_name]
+        assert field_name not in item_schema.get("required", [])
+        assert "default" not in property_schema
+        assert '"null"' not in json.dumps(property_schema)
 
 
 def test_read_tool_schemas_expose_limits_and_required_fields():

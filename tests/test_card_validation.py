@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from pydantic import ValidationError
 
@@ -99,6 +101,16 @@ def test_card_update_preserves_text_and_normalizes_tags():
         "back": "Neue Antwort",
         "tags": ["mathe", "prüfung"],
     }
+
+
+def test_card_update_schema_marks_patch_fields_omittable_but_non_null():
+    schema = CardUpdateInput.model_json_schema()
+
+    for field_name in ("front", "back", "tags"):
+        property_schema = schema["properties"][field_name]
+        assert field_name not in schema.get("required", [])
+        assert "default" not in property_schema
+        assert '"null"' not in json.dumps(property_schema)
 
 
 @pytest.mark.parametrize(
