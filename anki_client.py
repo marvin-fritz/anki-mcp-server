@@ -8,7 +8,13 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from config import ANKI_CONNECT_TIMEOUT_SECONDS, ANKI_CONNECT_URL, ANKI_CONNECT_VERSION
+from card_intelligence import NoteInfo
+from config import (
+    ANKI_CONNECT_TIMEOUT_SECONDS,
+    ANKI_CONNECT_URL,
+    ANKI_CONNECT_VERSION,
+    DEFAULT_MODEL,
+)
 from models import CardInput
 
 Transport = Callable[[Request, float], Any]
@@ -172,6 +178,96 @@ class AnkiClient:
                 f"Der Notiztyp {model_name} benötigt die Felder Front und Back; "
                 f"fehlend: {joined}."
             )
+
+    @staticmethod
+    def _quote_search(value: str) -> str:
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+
+    @classmethod
+    def _build_search_query(
+        cls, text: str | None = None, deck: str | None = None
+    ) -> str:
+        parts = [f"note:{cls._quote_search(DEFAULT_MODEL)}"]
+        if deck is not None:
+            parts.append(f"deck:{cls._quote_search(deck)}")
+        if text is not None:
+            parts.append(cls._quote_search(text))
+        return " ".join(parts)
+
+    def find_notes(self, query: str) -> list[int]:
+        result = self.request("findNotes", {"query": query})
+        if not isinstance(result, list) or not all(
+            isinstance(note_id, int) and not isinstance(note_id, bool)
+            for note_id in result
+        ):
+            raise AnkiConnectError("Die Notiz-IDs von AnkiConnect sind ungültig.")
+        return result
+
+    def find_model_note_ids(self, deck: str | None = None) -> list[int]:
+        return self.find_notes(self._build_search_query(deck=deck))
+
+    def get_notes_info(self, note_ids: list[int]) -> list[NoteInfo]:
+        if not note_ids:
+            return []
+        result = self.request("notesInfo", {"notes": note_ids})
+        if not isinstance(result, list):
+            raise AnkiConnectError("Die Notizinformationen von AnkiConnect sind ungültig.")
+
+        notes: list[NoteInfo] = []
+        for entry in result:
+            if entry == {}:
+                continue
+            if not isinstance(entry, dict):
+                raise AnkiConnectError(
+                    "Die Notizinformationen von AnkiConnect sind ungültig."
+                )
+            if entry.get("modelName") != DEFAULT_MODEL:
+                continue
+
+            note_id = entry.get("noteId")
+            tags = entry.get("tags")
+            fields = entry.get("fields")
+            if (
+                isinstance(note_id, bool)
+                or not isinstance(note_id, int)
+                or not isinstance(tags, list)
+                or not all(isinstance(tag, str) for tag in tags)
+                or not isinstance(fields, dict)
+            ):
+                raise AnkiConnectError(
+                    "Die Notizinformationen von AnkiConnect sind ungültig."
+                )
+
+            front_field = fields.get("Front")
+            back_field = fields.get("Back")
+            if (
+                not isinstance(front_field, dict)
+                or not isinstance(front_field.get("value"), str)
+                or not isinstance(back_field, dict)
+                or not isinstance(back_field.get("value"), str)
+            ):
+                raise AnkiConnectError(
+                    "Die Notizinformationen von AnkiConnect sind ungültig."
+                )
+            notes.append(
+                NoteInfo(
+                    note_id=note_id,
+                    front=front_field["value"],
+                    back=back_field["value"],
+                    tags=tuple(tags),
+                )
+            )
+        return notes
+
+    def search_notes(
+        self, text: str, deck: str | None = None, limit: int = 20
+    ) -> list[NoteInfo]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise ValueError("Suchlimit muss zwischen 1 und 100 liegen.")
+        note_ids = self.find_notes(self._build_search_query(text=text, deck=deck))
+        notes = self.get_notes_info(note_ids[:limit])
+        return sorted(notes, key=lambda note: note.note_id)
 
     def add_card(self, deck: str, model: str, card: CardInput) -> int:
         note = {

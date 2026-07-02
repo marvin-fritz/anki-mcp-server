@@ -4,6 +4,7 @@ from urllib.error import URLError
 import pytest
 
 from anki_client import AnkiClient, AnkiConnectError
+from card_intelligence import NoteInfo
 from models import CardInput
 
 
@@ -427,3 +428,178 @@ def test_invalid_model_results_are_understandable(method, response):
             client.get_model_field_names("Alpha Anki Basic")
         else:
             client.create_model("Alpha Anki Basic")
+
+
+def test_find_notes_and_notes_info_use_exact_payloads():
+    responses = iter(
+        [
+            {"result": [7], "error": None},
+            {
+                "result": [
+                    {
+                        "noteId": 7,
+                        "tags": ["network"],
+                        "modelName": "Alpha Anki Basic",
+                        "fields": {
+                            "Front": {"value": "Was ist TCP?", "order": 0},
+                            "Back": {"value": "Ein Transportprotokoll.", "order": 1},
+                        },
+                    }
+                ],
+                "error": None,
+            },
+        ]
+    )
+    bodies = []
+
+    def transport(request, *, timeout):
+        bodies.append(json.loads(request.data.decode("utf-8")))
+        return FakeResponse(next(responses))
+
+    client = AnkiClient(transport=transport)
+    assert client.find_notes('note:"Alpha Anki Basic"') == [7]
+    assert client.get_notes_info([7]) == [
+        NoteInfo(
+            note_id=7,
+            front="Was ist TCP?",
+            back="Ein Transportprotokoll.",
+            tags=("network",),
+        )
+    ]
+    assert bodies == [
+        {
+            "action": "findNotes",
+            "version": 6,
+            "params": {"query": 'note:"Alpha Anki Basic"'},
+        },
+        {
+            "action": "notesInfo",
+            "version": 6,
+            "params": {"notes": [7]},
+        },
+    ]
+
+
+def test_get_notes_info_empty_list_skips_transport():
+    def transport(request, *, timeout):
+        raise AssertionError("notesInfo transport was called")
+
+    assert AnkiClient(transport=transport).get_notes_info([]) == []
+
+
+def test_search_notes_escapes_input_limits_ids_and_sorts_notes():
+    captured = []
+    responses = iter(
+        [
+            {"result": [3, 1, 2], "error": None},
+            {
+                "result": [
+                    {
+                        "noteId": 3,
+                        "tags": [],
+                        "modelName": "Alpha Anki Basic",
+                        "fields": {
+                            "Front": {"value": "TCP drei"},
+                            "Back": {"value": "A3"},
+                        },
+                    },
+                    {
+                        "noteId": 1,
+                        "tags": ["tcp"],
+                        "modelName": "Alpha Anki Basic",
+                        "fields": {
+                            "Front": {"value": "TCP eins"},
+                            "Back": {"value": "A1"},
+                        },
+                    },
+                ],
+                "error": None,
+            },
+        ]
+    )
+
+    def transport(request, *, timeout):
+        captured.append(json.loads(request.data.decode("utf-8")))
+        return FakeResponse(next(responses))
+
+    notes = AnkiClient(transport=transport).search_notes(
+        'TCP "Handshake" \\ Pfad', 'Netz "A"', limit=2
+    )
+
+    assert [note.note_id for note in notes] == [1, 3]
+    assert captured[0]["params"]["query"] == (
+        'note:"Alpha Anki Basic" deck:"Netz \\"A\\"" '
+        '"TCP \\"Handshake\\" \\\\ Pfad"'
+    )
+    assert captured[1]["params"] == {"notes": [3, 1]}
+
+
+def test_find_model_note_ids_has_no_raw_query_input():
+    captured = {}
+    client = AnkiClient(
+        transport=transport_with({"result": [1, 2], "error": None}, captured)
+    )
+
+    assert client.find_model_note_ids("Study") == [1, 2]
+    assert captured["body"]["params"]["query"] == (
+        'note:"Alpha Anki Basic" deck:"Study"'
+    )
+
+
+@pytest.mark.parametrize("result", [[True], [1, "2"], "1", None])
+def test_find_notes_rejects_invalid_results(result):
+    client = AnkiClient(transport=transport_with({"result": result, "error": None}, {}))
+    with pytest.raises(AnkiConnectError, match="Notiz-IDs"):
+        client.find_notes('note:"Alpha Anki Basic"')
+
+
+def test_notes_info_filters_empty_and_foreign_models():
+    client = AnkiClient(
+        transport=transport_with(
+            {
+                "result": [
+                    {},
+                    {
+                        "noteId": 2,
+                        "tags": [],
+                        "modelName": "Einfach",
+                        "fields": {},
+                    },
+                ],
+                "error": None,
+            },
+            {},
+        )
+    )
+    assert client.get_notes_info([1, 2]) == []
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "invalid",
+        {"noteId": True, "tags": [], "modelName": "Alpha Anki Basic", "fields": {}},
+        {"noteId": 1, "tags": [2], "modelName": "Alpha Anki Basic", "fields": {}},
+        {
+            "noteId": 1,
+            "tags": [],
+            "modelName": "Alpha Anki Basic",
+            "fields": {"Front": {"value": "Q"}},
+        },
+        {
+            "noteId": 1,
+            "tags": [],
+            "modelName": "Alpha Anki Basic",
+            "fields": {
+                "Front": {"value": "Q"},
+                "Back": {"value": 2},
+            },
+        },
+    ],
+)
+def test_notes_info_rejects_malformed_canonical_entries(entry):
+    client = AnkiClient(
+        transport=transport_with({"result": [entry], "error": None}, {})
+    )
+    with pytest.raises(AnkiConnectError, match="Notizinformationen"):
+        client.get_notes_info([1])
